@@ -17,8 +17,8 @@ This moves the state-file traffic into code. Three subcommands:
                ranked/vetoed/expired/unreachable/gave_up rows Step 5's
                report is built from
 
-Selection and projection follow Step 1's existing rules exactly (status
-filter, tracker exclusion, focus filter, `--limit`/`--all`); the write-back
+Selection and projection follow Step 1's rules (status filter, tracker
+exclusion, focus filter, saved fit order, `--limit`/`--all`); the write-back
 follows Step 4's existing rules exactly (the `location` -> `location_verdict`
 legacy migration, the deadline null-is-not-a-correction rule, verbatim
 strengths/gaps persistence, idempotent skip of already-ranked entries); the
@@ -45,6 +45,7 @@ import sys
 import tempfile
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +64,10 @@ ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # owns the set; tests/test_rank_command.py asserts rank.md's JSON contract
 # names exactly these, so the spec and the tool cannot drift apart.
 AGENT_STATUSES = ("scored", "expired", "unreachable")
+
+# The values the two veto gates may take (rank.md Step 2). Step 5's veto is an
+# exact match on "FAIL", so any other spelling would shortlist a deal-breaker.
+GATE_VERDICTS = ("PASS", "FAIL", "FLAG")
 
 # A posting that could not be fetched is `unreachable`, not `expired`, and is
 # retried on later runs (#534). It gives up to `expired` only after this many
@@ -87,6 +92,9 @@ def load_state(path: Path) -> tuple[dict, dict]:
     seen = doc.get("seen") if isinstance(doc, dict) and "seen" in doc else doc
     if not isinstance(seen, dict):
         sys.exit(f"{path}: expected an object of job entries")
+    for key, value in seen.items():
+        if not isinstance(value, dict):
+            sys.exit(f"{path}: entry is not an object: {key}")
     return doc, seen
 
 
@@ -138,23 +146,144 @@ def norm(text) -> str:
     # Combining marks can distinguish names even after NFC (e.g. Indic vowels).
     return "".join(
         char for char in text
-        if char.isalnum() or unicodedata.category(char).startswith("M")
+        # "+" and "#" carry identity: "C++", "C#" and "C" are different jobs.
+        if char.isalnum() or char in "+#" or unicodedata.category(char).startswith("M")
     )
 
 
-def tracker_pairs(path: Path) -> set[tuple[str, str]]:
-    """company+role pairs already in the tracker - out of scope for ranking."""
+def tracker_rows(path: Path) -> list[dict]:
+    """Every tracker row, or none when there is no tracker yet."""
     if not path.is_file():
-        return set()
+        return []
     import csv
 
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as fh:
+            return list(csv.DictReader(fh))
+    except UnicodeDecodeError:
+        # A spreadsheet's plain "CSV" save writes the ANSI code page (cp1252 on
+        # most Western installs), so any accented company name stops decoding.
+        sys.exit(f"{path} is not UTF-8 text - re-save it as CSV UTF-8")
+
+
+def pairs_from_rows(rows: list[dict]) -> set[tuple[str, str]]:
+    """company+role pairs already in the tracker - out of scope for ranking."""
     pairs = set()
-    with path.open(encoding="utf-8-sig", newline="") as fh:
-        for row in csv.DictReader(fh):
-            company, role = norm(row.get("company")), norm(row.get("role"))
-            if company:
-                pairs.add((company, role))
+    for row in rows:
+        company, role = norm(row.get("company")), norm(row.get("role"))
+        if company:
+            pairs.add((company, role))
     return pairs
+
+
+def tracker_pairs(path: Path) -> set[tuple[str, str]]:
+    """company+role pairs already in the tracker (also used by scrape_state)."""
+    return pairs_from_rows(tracker_rows(path))
+
+
+# Legal-form words, compared after norm(): "A/S" is "as", "S.p.A." is "spa".
+LEGAL_FORMS = frozenset(
+    "ab ag aps as asa bv co corp corporation gmbh group holding holdings inc incorporated "
+    "kg limited llc llp ltd nv oy oyj plc pte pty pvt sa sarl sas se spa srl".split()
+)
+
+# A trailing country name, as a portal or tracker writes it: "Acme Denmark".
+# English names, then common local and short forms. Longest first, so "South
+# Korea" is stripped whole rather than as "Korea" with "South" left behind.
+COUNTRIES = sorted(
+    (
+        tuple(norm(word) for word in name.split())
+        for name in (
+            "Afghanistan, Albania, Algeria, Andorra, Angola, Antigua and Barbuda, Argentina, "
+            "Armenia, Australia, Austria, Azerbaijan, Bahamas, Bahrain, Bangladesh, Barbados, "
+            "Belarus, Belgium, Belize, Benin, Bhutan, Bolivia, Bosnia and Herzegovina, Botswana, "
+            "Brazil, Brunei, Bulgaria, Burkina Faso, Burundi, Cambodia, Cameroon, Canada, "
+            "Cape Verde, Central African Republic, Chad, Chile, China, Colombia, Comoros, Congo, "
+            "Costa Rica, Croatia, Cuba, Cyprus, Czech Republic, Czechia, Denmark, Djibouti, "
+            "Dominica, Dominican Republic, Ecuador, Egypt, El Salvador, Equatorial Guinea, "
+            "Eritrea, Estonia, Eswatini, Ethiopia, Fiji, Finland, France, Gabon, Gambia, Georgia, "
+            "Germany, Ghana, Greece, Grenada, Guatemala, Guinea, Guinea-Bissau, Guyana, Haiti, "
+            "Honduras, Hong Kong, Hungary, Iceland, India, Indonesia, Iran, Iraq, Ireland, Israel, "
+            "Italy, Ivory Coast, Jamaica, Japan, Jordan, Kazakhstan, Kenya, Kiribati, Korea, "
+            "Kosovo, Kuwait, Kyrgyzstan, Laos, Latvia, Lebanon, Lesotho, Liberia, Libya, "
+            "Liechtenstein, Lithuania, Luxembourg, Madagascar, Malawi, Malaysia, Maldives, Mali, "
+            "Malta, Marshall Islands, Mauritania, Mauritius, Mexico, Micronesia, Moldova, Monaco, "
+            "Mongolia, Montenegro, Morocco, Mozambique, Myanmar, Namibia, Nauru, Nepal, "
+            "Netherlands, New Zealand, Nicaragua, Niger, Nigeria, North Macedonia, Norway, Oman, "
+            "Pakistan, Palau, Palestine, Panama, Papua New Guinea, Paraguay, Peru, Philippines, "
+            "Poland, Portugal, Qatar, Romania, Russia, Rwanda, Saint Kitts and Nevis, "
+            "Saint Lucia, Saint Vincent and the Grenadines, Samoa, San Marino, "
+            "Sao Tome and Principe, Saudi Arabia, Senegal, Serbia, Seychelles, Sierra Leone, "
+            "Singapore, Slovakia, Slovenia, Solomon Islands, Somalia, South Africa, South Korea, "
+            "South Sudan, Spain, Sri Lanka, Sudan, Suriname, Sweden, Switzerland, Syria, Taiwan, "
+            "Tajikistan, Tanzania, Thailand, Timor-Leste, Togo, Tonga, Trinidad and Tobago, "
+            "Tunisia, Turkey, Turkiye, Turkmenistan, Tuvalu, Uganda, Ukraine, "
+            "United Arab Emirates, United Kingdom, United States, Uruguay, Uzbekistan, Vanuatu, "
+            "Vatican City, Venezuela, Vietnam, Yemen, Zambia, Zimbabwe, "
+            "Belgique, België, Danmark, Deutschland, Eesti, España, Italia, Magyarország, "
+            "Nederland, Norge, Österreich, Polska, Schweiz, Suisse, Suomi, Sverige, "
+            "KSA, UAE, UK, US, USA"
+        ).split(", ")
+    ),
+    key=len,
+    reverse=True,
+)
+
+
+def company_key(name) -> str:
+    """norm() of a company name without its trailing legal forms or country.
+
+    A portal writes "Acme" where the tracker holds "Acme A/S" or "Acme Denmark
+    GmbH". Only rank.md rule 8's marker matches on this: a false match adds a
+    marker, while the company+role exclusion hides jobs, so that keeps norm().
+    A name is never stripped to nothing ("Group" stays "group").
+    """
+    words = [word for word in map(norm, str(name or "").split()) if word]
+    while len(words) > 1:
+        if words[-1] in LEGAL_FORMS:
+            words.pop()
+            continue
+        country = next(
+            (c for c in COUNTRIES if len(words) > len(c) and tuple(words[-len(c):]) == c), None
+        )
+        if not country:
+            break
+        del words[-len(country):]
+    return "".join(words)
+
+
+def latest_by_company(rows: list[dict]) -> dict[str, dict]:
+    """The most recent tracker row per company_key, whatever its status.
+
+    The exclusion above only matches the exact role, so the same company's
+    next posting used to rank with no trace of an earlier application - a
+    rejection that may carry a re-application cool-down, or one still open.
+    This is a signal for rank.md rule 8, never a veto. `company` is the
+    tracker's own spelling, so a loose match can be judged by eye. Status
+    spaces become underscores, folding the legacy `no response` and `offer
+    declined` spellings into the canonical ones. An unparseable date is kept
+    as null, never guessed (rule 6's defensive-parse rule), and sorts behind
+    any real date; on a tie the later tracker row wins.
+    """
+    latest: dict[str, tuple[date, dict]] = {}
+    for row in rows:
+        key = company_key(row.get("company"))
+        if not key:
+            continue
+        when = parse_iso(row.get("date"))
+        sort_key = when or date.min
+        if key in latest and sort_key < latest[key][0]:
+            continue
+        latest[key] = (
+            sort_key,
+            {
+                "company": str(row.get("company")).strip(),
+                "status": "_".join(str(row.get("status") or "").casefold().split()) or None,
+                "role": str(row.get("role") or "").strip() or None,
+                "date": when.isoformat() if when else None,
+            },
+        )
+    return {key: outcome for key, (_, outcome) in latest.items()}
 
 
 def entry_location_verdict(entry: dict) -> str | None:
@@ -170,7 +299,9 @@ def entry_location_verdict(entry: dict) -> str | None:
 
 def cmd_candidates(args) -> int:
     _, seen = load_state(args.state)
-    excluded = tracker_pairs(args.tracker)
+    rows = tracker_rows(args.tracker)
+    excluded = pairs_from_rows(rows)
+    prior_by_company = latest_by_company(rows)
 
     selected, skipped_tracker = [], 0
     for key, entry in seen.items():
@@ -191,18 +322,25 @@ def cmd_candidates(args) -> int:
             ).lower()
             if args.focus.lower() not in haystack:
                 continue
-        selected.append(
-            {
-                "key": key,
-                "title": entry.get("title"),
-                "company": entry.get("company"),
-                "url": entry.get("url"),
-                "portal": entry.get("portal"),
-                "deadline": entry.get("deadline"),
-                "posted_date": entry.get("posted_date"),
-            }
-        )
+        row = {
+            "key": key,
+            "title": entry.get("title"),
+            "company": entry.get("company"),
+            "url": entry.get("url"),
+            "portal": entry.get("portal"),
+            "deadline": entry.get("deadline"),
+            "posted_date": entry.get("posted_date"),
+            "employment_type": entry.get("employment_type"),
+        }
+        # Only on a match, so the projection stays compact for everyone else.
+        prior = prior_by_company.get(company_key(entry.get("company")))
+        if prior:
+            row["prior_outcome"] = prior
+        selected.append(row)
 
+    # Python's stable sort preserves saved order within each fit level.
+    fit_order = {"high": 0, "medium": 1, "low": 2}
+    selected.sort(key=lambda row: fit_order.get(str(seen[row["key"]].get("fit")), len(fit_order)))
     eligible = len(selected)
     if args.limit > 0:
         selected = selected[: args.limit]
@@ -225,7 +363,9 @@ def cmd_candidates(args) -> int:
 def cmd_sweep(args) -> int:
     doc, seen = load_state(args.state)
     today = args.today
-    exclude = {k for k in (args.exclude or "").split(",") if k}
+    # "a_b, c_d" is as natural a comma-separated list as "a_b,c_d"; keys never
+    # carry surrounding whitespace, so a space must not un-exclude a key.
+    exclude = {k.strip() for k in (args.exclude or "").split(",") if k.strip()}
 
     expired, closing, unparseable, checked = [], [], [], 0
     for key, entry in seen.items():
@@ -273,15 +413,20 @@ def cmd_sweep(args) -> int:
 
 
 def overall_score(scores: dict) -> int:
-    total = 0.0
+    if not isinstance(scores, dict):
+        raise ValueError("scores must be an object")
+    total = Fraction(0)
     for dim, weight in WEIGHTS.items():
         value = scores.get(dim)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"missing or non-numeric score '{dim}'")
         if not 0 <= value <= 100:
             raise ValueError(f"score '{dim}' must be finite and between 0 and 100")
-        total += float(value) * weight
-    return int(total + 0.5)
+        # Scores and documented percentage weights are decimal quantities.
+        # Binary float summation can turn 59.5 into 59.49999999999999 and drop
+        # an otherwise valid result into the lower verdict band.
+        total += Fraction(str(value)) * Fraction(str(weight))
+    return int(total + Fraction(1, 2))
 
 
 def band(score: int) -> str:
@@ -306,8 +451,11 @@ def cmd_apply(args) -> int:
 
     rows, expired, unreachable, gave_up, errors = [], [], [], [], []
     for result in results:
+        if not isinstance(result, dict):
+            errors.append({"key": None, "error": "result is not an object"})
+            continue
         key = result.get("key")
-        entry = seen.get(key)
+        entry = seen.get(key) if isinstance(key, str) else None
         if entry is None:
             errors.append({"key": key, "error": "no such key in seen_jobs.json"})
             continue
@@ -379,6 +527,15 @@ def cmd_apply(args) -> int:
         except ValueError as exc:
             errors.append({"key": key, "error": str(exc)})
             continue
+        bad_gate = next(
+            (f for f in ("location_verdict", "language_gate") if result.get(f) and result[f] not in GATE_VERDICTS),
+            None,
+        )
+        if bad_gate:
+            errors.append(
+                {"key": key, "error": f"unknown {bad_gate} {result[bad_gate]!r}; expected one of {', '.join(GATE_VERDICTS)}"}
+            )
+            continue
 
         # A missing deadline from the fresh fetch is not a correction to the
         # stored date. Scored keys are excluded from the later sweep, so apply
@@ -419,6 +576,24 @@ def cmd_apply(args) -> int:
             value = result.get(field)
             if isinstance(value, list):
                 entry[field] = [str(b) for b in value][:3]
+        # The scoring agent's posting_guard verdict line ("clean" or the ⚠ line).
+        # Additive and optional: an agent on an older prompt returns none, and
+        # nothing is written. Stored so a later reader can see why a row carried
+        # a marker without re-fetching the posting.
+        # Normalised so Step 5's "anything other than clean" rule holds whether
+        # the agent returned "clean" or the gate's first line verbatim: any clean
+        # verdict (with or without its context parenthetical) stores as "clean";
+        # a ⚠ verdict stores without the "posting_guard:" prefix. A rescoring
+        # result without a guard drops a stale one - absence means "not run",
+        # and last run's verdict would mislabel this run's fetch.
+        guard = result.get("guard")
+        if isinstance(guard, str) and guard.strip():
+            text = guard.strip()
+            if text.lower().startswith("posting_guard:"):
+                text = text[len("posting_guard:"):].strip()
+            entry["guard"] = "clean" if text.lower().startswith("clean") else text[:200]
+        else:
+            entry.pop("guard", None)
 
         rows.append(
             {
@@ -434,9 +609,11 @@ def cmd_apply(args) -> int:
                 "language_note": entry.get("language_note"),
                 "deadline": entry.get("deadline"),
                 "posted_date": entry.get("posted_date"),
+                "employment_type": entry.get("employment_type"),
                 "urgent": bool(parsed and today <= parsed <= today + timedelta(days=URGENT_DAYS)),
                 "strengths": entry.get("strengths", []),
                 "gaps": entry.get("gaps", []),
+                "guard": entry.get("guard"),
             }
         )
 
